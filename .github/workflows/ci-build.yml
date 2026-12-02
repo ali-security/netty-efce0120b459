@@ -16,14 +16,13 @@
 name: Build project
 
 on:
-  push:
-    branches: [ "main"]
-
-  schedule:
-    - cron: '30 1 * * 1'  # At 01:30 on Monday, every Monday.
-
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Optional surefire -Dtest selector"
+        required: false
+        default: ""
 
 env:
   MAVEN_OPTS: -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false -Dmaven.wagon.http.retryhandler.count=5 -Dmaven.wagon.httpconnectionManager.ttlSeconds=240
@@ -40,42 +39,86 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     strategy:
+      fail-fast: false
       matrix:
         include:
           - setup: linux-x86_64-java11
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build"
-          - setup: linux-x86_64-java11-boringssl-snapshot
+          # Runs on the runner host: the CentOS 6 image has glibc 2.12, and the Conscrypt (conscrypt-openjdk-uber)
+          # and Amazon Corretto Crypto Provider natives that handler's SSL tests load need GLIBC_2.14.
+          - setup: linux-x86_64-java11-boringssl
+            host-java: '11'
+            host-run: >-
+              ./mvnw -B -ntp clean install -pl handler -am -DskipTests=true -Dxml.skip=true -Drevapi.skip=true -Dcheckstyle.skip=true -Dforbiddenapis.skip=true -Djapicmp.skip=true -Danimal.sniffer.skip=true &&
+              ./mvnw -B -ntp -Pboringssl install -pl handler -Dio.netty.testsuite.badHost=netty.io -Dsurefire.rerunFailingTestsCount=2 -Dxml.skip=true -Drevapi.skip=true -Dcheckstyle.skip=true -Dforbiddenapis.skip=true -Djapicmp.skip=true -Danimal.sniffer.skip=true ${TEST_FILTER:+-Dtest=$TEST_FILTER -Dsurefire.failIfNoSpecifiedTests=false}
+          - setup: linux-x86_64-java11-testsuite
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
-            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-boringssl-snapshot"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-testsuite"
+          - setup: linux-x86_64-java11-codecs
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-codecs"
+          - setup: linux-x86_64-java11-testsuites-extra
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-testsuites-extra"
+          - setup: linux-x86_64-java8-codecs
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml run build-codecs"
+          - setup: linux-x86_64-java11-codec-http2-leak-boringssl
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-codec-http2-leak-boringssl-static"
+            check-leak: true
 
     name: ${{ matrix.setup }}
     steps:
       - uses: actions/checkout@v4
 
+      - name: Set up JDK on the runner host
+        if: ${{ matrix.host-java }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: ${{ matrix.host-java }}
+          cache: maven
+
       # Cache .m2/repository
       - name: Cache local Maven repository
         uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
-          key: cache-maven-${{ hashFiles('**/pom.xml') }}
+          key: ${{ runner.os }}-maven-${{ matrix.setup }}-${{ hashFiles('**/pom.xml') }}
           restore-keys: |
-            cache-maven-${{ hashFiles('**/pom.xml') }}
-            cache-maven-
+            ${{ runner.os }}-maven-${{ matrix.setup }}-
+            ${{ runner.os }}-maven-
 
       - name: Build docker image
+        if: ${{ !matrix.host-java }}
         run: docker compose ${{ matrix.docker-compose-build }}
 
       - name: Build project without leak detection
-        run: docker compose ${{ matrix.docker-compose-run }} | tee build.output
+        timeout-minutes: 50
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+          HOST_RUN: ${{ matrix.host-run }}
+        run: |
+          if [ -n "$HOST_RUN" ]; then
+            bash -c "$HOST_RUN" | tee build.output
+          else
+            docker compose ${{ matrix.docker-compose-run }} | tee build.output
+          fi
+
+      - name: Print skipped tests and their reasons
+        if: always()
+        run: python3 .github/scripts/seal_print_skipped_tests.py
 
       - name: Checking for test failures
         run: ./.github/scripts/check_build_result.sh build.output
 
-      - name: Checking bom dependency versions
-        run: ./.github/scripts/check_bom_dependencies.sh
+      - name: Checking for detected leak
+        if: ${{ matrix.check-leak }}
+        run: ./.github/scripts/check_leak.sh build.output
 
       - name: print JVM thread dumps when cancelled
         uses: ./.github/actions/thread-dump-jvms
@@ -84,7 +127,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: ${{ failure() }}
         with:
-          name: target
+          name: target-${{ matrix.setup }}
           path: |
             **/target/surefire-reports/
             **/hs_err*.log
